@@ -1,113 +1,120 @@
-# Application Context Configuration
+# Autoconfiguration
 
-This branch is about feeding configuration into the context the right way: per-environment
-datasources driven by profiles, a SpEL expression that turns a string into an array,
-type-safe date/time properties, and a runner that reports what the context ended up with.
+Spring Boot decides at startup which configurations to apply based on what's on the
+classpath, what beans already exist, and what properties are set. This branch is about
+*seeing* those decisions and *overriding* them.
 
-Earlier topics stay available under [`docs/`](docs). Code for this one lives under
-`com.makumar.iep.context`. Run its tests with:
-
-```bash
-./mvnw test -Dtest=LocalProfileDataSourceTest,HyphenatedItemsTest,SchedulePropertiesTest,ContextInspectorTest
-```
-
-## 1. One datasource per profile
-
-Three profiles, three ways of pointing at a database. Only the matching
-`application-<profile>.properties` is layered on top of the shared `application.properties`.
-
-### `local` &mdash; embedded H2
-
-Nothing to install. The database lives in memory for the life of the JVM.
+Earlier topics stay available under [`docs/`](docs). The exclusion behaviour is verified
+by `DataSourceAutoConfigurationExclusionTest`:
 
 ```bash
-./mvnw spring-boot:run -Dspring-boot.run.profiles=local
+./mvnw test -Dtest=DataSourceAutoConfigurationExclusionTest
 ```
 
-`LocalProfileDataSourceTest` activates this profile, checks the connection really is H2
-(`DatabaseProductName == "H2"`), and round-trips a `Note` through the repository.
+## 1. Reading the Conditions Evaluation Report
 
-### `dev` &mdash; PostgreSQL in Docker
-
-A `docker-compose.yml` ships a PostgreSQL instance. It is published on **5544** (not the
-default 5432) so it doesn't collide with any PostgreSQL already installed on the machine.
+Two equivalent switches turn on the report:
 
 ```bash
-docker compose up -d                                   # start PostgreSQL
-./mvnw spring-boot:run -Dspring-boot.run.profiles=dev  # connect to it
-docker compose down                                    # stop it (data is kept in a volume)
+./mvnw spring-boot:run -Dspring-boot.run.arguments=--debug   # launch flag
+# or set in any property source:
+debug=true
 ```
 
-With `ddl-auto=update` the app creates the `notes` table on first start.
+On startup you then get a **CONDITIONS EVALUATION REPORT** split into four parts:
 
-### `prod` &mdash; everything from the environment
+- **Positive matches** &mdash; autoconfigurations that were applied, and *why*.
+- **Negative matches** &mdash; autoconfigurations that were skipped, and which condition failed.
+- **Exclusions** &mdash; anything you explicitly excluded (see section 2).
+- **Unconditional classes** &mdash; configurations that always apply.
 
-The production profile holds no credentials. Each value is a placeholder resolved from
-the environment at startup, and a missing variable fails fast:
+### What a DataSource match looks like
 
-```properties
-spring.datasource.url=${JDBC_DATABASE_URL}
-spring.datasource.username=${JDBC_DATABASE_USERNAME}
-spring.datasource.password=${JDBC_DATABASE_PASSWORD}
+This is the real excerpt for our app (H2 on the classpath, no explicit URL):
+
+```text
+   DataSourceAutoConfiguration matched:
+      - @ConditionalOnClass found required classes 'javax.sql.DataSource',
+        'org.springframework.jdbc.datasource.embedded.EmbeddedDatabaseType' (OnClassCondition)
+      - @ConditionalOnMissingBean (types: io.r2dbc.spi.ConnectionFactory; ...) did not find any beans (OnBeanCondition)
+
+   DataSourceConfiguration.Hikari matched:
+      - @ConditionalOnClass found required class 'com.zaxxer.hikari.HikariDataSource' (OnClassCondition)
+      - @ConditionalOnProperty (spring.datasource.type=com.zaxxer.hikari.HikariDataSource) matched (OnPropertyCondition)
+      - @ConditionalOnMissingBean (types: javax.sql.DataSource; ...) did not find any beans (OnBeanCondition)
 ```
 
-```bash
-JDBC_DATABASE_URL=jdbc:postgresql://db.internal:5432/iep \
-JDBC_DATABASE_USERNAME=iep \
-JDBC_DATABASE_PASSWORD=*** \
-java -jar target/springboot-iep-0.0.1-SNAPSHOT.jar --spring.profiles.active=prod
+Read that as: *the JDBC classes are present, no R2DBC connection factory exists, Hikari is
+on the classpath, and no `DataSource` has been defined yet* &mdash; so Boot builds a
+Hikari-pooled `DataSource`. If you ever wonder "why did/didn't I get a DataSource?", this
+is exactly where the answer is.
+
+### What a Tomcat match looks like
+
+```text
+   ServletWebServerFactoryAutoConfiguration matched:
+      - @ConditionalOnClass found required class 'jakarta.servlet.ServletRequest' (OnClassCondition)
+      - found 'session' scope (OnWebApplicationCondition)
 ```
 
-## 2. Splitting a property into an array with SpEL
+The servlet API on the classpath plus a servlet web application is what gives you the
+embedded Tomcat factory. Swap the web starter for `spring-boot-starter-webflux` and this
+block moves to the negative matches, replaced by the reactive (Netty) equivalent.
 
-`HyphenatedItems` turns a single hyphen-delimited property into a `String[]`:
+### What to look for when debugging
+
+| You see... | It means... |
+| ---------- | ----------- |
+| your autoconfig under **Positive matches** | it ran; check the listed conditions to confirm *why* |
+| it under **Negative matches** | read the single failing condition &mdash; usually a missing class (`OnClassCondition`), a missing or already-present bean (`OnBeanCondition`), or an unset property (`OnPropertyCondition`) |
+| `OnClassCondition` failing | a dependency is missing from the classpath |
+| `OnBeanCondition` (`@ConditionalOnMissingBean`) backing off | you (or another autoconfig) already defined that bean |
+| it under **Exclusions** | you turned it off on purpose |
+
+## 2. Disabling an autoconfiguration
+
+`DataSourceAutoConfigurationExclusionTest` shows the default and both overrides, each in an
+isolated `@EnableAutoConfiguration` context so the real application (which needs its
+datasource for JPA) is left alone.
+
+### a. Via the annotation
 
 ```java
-public HyphenatedItems(@Value("#{'${app.items}'.split('-')}") String[] items) { ... }
+@SpringBootApplication(exclude = DataSourceAutoConfiguration.class)
+public class SomeApplication { ... }
 ```
 
-The placeholder `${app.items}` is substituted first, leaving the SpEL expression
-`'ledger-cache-scheduler'.split('-')`, which evaluates to the array. `HyphenatedItemsTest`
-asserts the property `app.items=ledger-cache-scheduler` arrives as
-`["ledger", "cache", "scheduler"]`.
+In the test this is expressed with the underlying `@EnableAutoConfiguration(exclude = ...)`,
+and the resulting context has **no** `DataSource` bean. Notably the context still starts:
+the JPA autoconfigurations are conditional on a datasource and quietly back off rather than
+failing.
 
-## 3. Binding several date/time formats
+### b. Via a property
 
-`ScheduleProperties` (`@ConfigurationProperties(prefix = "app.schedule")`) maps four
-properties into `LocalDate` / `LocalDateTime`:
+```properties
+spring.autoconfigure.exclude=org.springframework.boot.autoconfigure.jdbc.DataSourceAutoConfiguration
+```
 
-| Property | Value | Type | How it's parsed |
-| -------- | ----- | ---- | --------------- |
-| `release-date` | `2026-01-15` | `LocalDate` | ISO, no annotation needed |
-| `review-date` | `15/01/2026` | `LocalDate` | `@DateTimeFormat(pattern = "dd/MM/yyyy")` |
-| `maintenance-window` | `2026-01-15T09:30:00` | `LocalDateTime` | ISO, no annotation needed |
-| `cutoff` | `2026-01-15 09:30` | `LocalDateTime` | `@DateTimeFormat(pattern = "yyyy-MM-dd HH:mm")` |
+Same effect, no recompilation, and it can be supplied per environment. The `noauto`
+profile (`application-noauto.properties`) uses this approach to switch off the datasource
+and the two persistence autoconfigurations together:
 
-Spring Boot's binder reads ISO-8601 out of the box; `@DateTimeFormat` is what lets the
-non-ISO values bind. `SchedulePropertiesTest` verifies all four. The class is discovered
-through `@ConfigurationPropertiesScan` on the application.
+```bash
+./mvnw spring-boot:run -Dspring-boot.run.profiles=noauto
+```
 
-## 4. Inspecting the context at startup
+The app boots with no database wiring at all &mdash; handy for confirming an
+autoconfiguration really was the thing pulling a bean in.
 
-`ContextInspectionRunner` is a `CommandLineRunner` that, once the context is up, logs:
-
-1. every property currently visible through the `Environment`, then
-2. all registered bean names in alphabetical order.
-
-The gathering logic sits in `ContextInspector`, which returns plain collections so it can
-be asserted in `ContextInspectorTest` rather than scraping log output.
-
-> The runner deliberately prints **all** environment properties, which includes OS
-> environment variables and system properties. That's useful for learning but would leak
-> secrets in a real deployment, so treat it as a diagnostic, not production code.
+> One caveat the test pins down: `spring.autoconfigure.exclude` is honoured by the real
+> `@EnableAutoConfiguration` import. It is **not** applied when you register an
+> autoconfiguration directly through `ApplicationContextRunner.withConfiguration(
+> AutoConfigurations.of(...))`, because that bypasses the import selector. Use the
+> annotation form (or a real Boot context) when you want to test the property.
 
 ## Files
 
 | File | Role |
 | ---- | ---- |
-| `application-local/dev/prod.properties` | per-profile datasource configuration |
-| `docker-compose.yml` | PostgreSQL for the `dev` profile |
-| `Note`, `NoteRepository` | a tiny entity to exercise the datasource |
-| `HyphenatedItems` | SpEL string-to-array parsing |
-| `ScheduleProperties` | date/time `@ConfigurationProperties` binding |
-| `ContextInspector`, `ContextInspectionRunner` | environment and bean reporting |
+| `DataSourceAutoConfigurationExclusionTest` | default presence + annotation and property exclusion |
+| `application-noauto.properties` | a profile that disables persistence autoconfiguration |
