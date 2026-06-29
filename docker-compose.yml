@@ -1,0 +1,22 @@
+services:
+  postgres:
+    image: postgres:16-alpine
+    container_name: iep-postgres
+    environment:
+      POSTGRES_DB: iep
+      POSTGRES_USER: iep
+      POSTGRES_PASSWORD: iep
+    # 5432 is often taken by a locally-installed PostgreSQL, so publish on a dedicated
+    # host port and point the dev profile at it.
+    ports:
+      - "5544:5432"
+    volumes:
+      - iep-postgres-data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U iep -d iep"]
+      interval: 5s
+      timeout: 3s
+      retries: 5
+
+volumes:
+  iep-postgres-data:
