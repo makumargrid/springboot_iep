@@ -1,125 +1,113 @@
-# Inversion of Control and Dependency Injection
+# Application Context Configuration
 
-This branch pokes at three corners of Spring's container that trip people up:
+This branch is about feeding configuration into the context the right way: per-environment
+datasources driven by profiles, a SpEL expression that turns a string into an array,
+type-safe date/time properties, and a runner that reports what the context ended up with.
 
-1. whether a bean is matched by the interface or the implementation type,
-2. why `@Autowired` on a `final` field doesn't work, and
-3. how to pick the right bean among several without reaching for `@Qualifier`.
-
-Everything here lives under `com.makumar.iep.ioc`. The claims below are backed by the
-tests in `src/test/java/com/makumar/iep/ioc` &mdash; run them with:
+Earlier topics stay available under [`docs/`](docs). Code for this one lives under
+`com.makumar.iep.context`. Run its tests with:
 
 ```bash
-./mvnw test -Dtest=InterfaceVsImplementationTest,FinalFieldInjectionTest,QualifierFreeInjectionTest
+./mvnw test -Dtest=LocalProfileDataSourceTest,HyphenatedItemsTest,SchedulePropertiesTest,ContextInspectorTest
 ```
 
-## 1. Interface vs. implementation as the bean type
+## 1. One datasource per profile
 
-`Foo` is an interface; `DefaultFoo` implements it. A `@Bean` method can declare either
-type as its return type:
+Three profiles, three ways of pointing at a database. Only the matching
+`application-<profile>.properties` is layered on top of the shared `application.properties`.
+
+### `local` &mdash; embedded H2
+
+Nothing to install. The database lives in memory for the life of the JVM.
+
+```bash
+./mvnw spring-boot:run -Dspring-boot.run.profiles=local
+```
+
+`LocalProfileDataSourceTest` activates this profile, checks the connection really is H2
+(`DatabaseProductName == "H2"`), and round-trips a `Note` through the repository.
+
+### `dev` &mdash; PostgreSQL in Docker
+
+A `docker-compose.yml` ships a PostgreSQL instance. It is published on **5544** (not the
+default 5432) so it doesn't collide with any PostgreSQL already installed on the machine.
+
+```bash
+docker compose up -d                                   # start PostgreSQL
+./mvnw spring-boot:run -Dspring-boot.run.profiles=dev  # connect to it
+docker compose down                                    # stop it (data is kept in a volume)
+```
+
+With `ddl-auto=update` the app creates the `notes` table on first start.
+
+### `prod` &mdash; everything from the environment
+
+The production profile holds no credentials. Each value is a placeholder resolved from
+the environment at startup, and a missing variable fails fast:
+
+```properties
+spring.datasource.url=${JDBC_DATABASE_URL}
+spring.datasource.username=${JDBC_DATABASE_USERNAME}
+spring.datasource.password=${JDBC_DATABASE_PASSWORD}
+```
+
+```bash
+JDBC_DATABASE_URL=jdbc:postgresql://db.internal:5432/iep \
+JDBC_DATABASE_USERNAME=iep \
+JDBC_DATABASE_PASSWORD=*** \
+java -jar target/springboot-iep-0.0.1-SNAPSHOT.jar --spring.profiles.active=prod
+```
+
+## 2. Splitting a property into an array with SpEL
+
+`HyphenatedItems` turns a single hyphen-delimited property into a `String[]`:
 
 ```java
-@Bean
-Foo foo() {                 // declared as the interface
-    return new DefaultFoo("from-interface");
-}
-
-@Bean
-DefaultFoo foo() {          // declared as the implementation
-    return new DefaultFoo("from-impl");
-}
+public HyphenatedItems(@Value("#{'${app.items}'.split('-')}") String[] items) { ... }
 ```
 
-The choice matters because **the container indexes a `@Bean` method by its declared
-return type**, not by the runtime type of whatever the method happens to return. The
-runtime type only enters the picture once the bean has actually been created.
+The placeholder `${app.items}` is substituted first, leaving the SpEL expression
+`'ledger-cache-scheduler'.split('-')`, which evaluates to the array. `HyphenatedItemsTest`
+asserts the property `app.items=ledger-cache-scheduler` arrives as
+`["ledger", "cache", "scheduler"]`.
 
-`InterfaceVsImplementationTest` nails this down:
+## 3. Binding several date/time formats
 
-- Declared as `Foo`, the bean is found by `Foo` but a lookup that forbids eager
-  initialisation (`getBeanNamesForType(DefaultFoo.class, true, false)`) finds **nothing**
-  until the singleton exists. Force the bean to be created and the very same lookup
-  suddenly reports it. So a by-implementation lookup can return different answers
-  depending on whether the bean has been instantiated yet &mdash; that's the "strange
-  behaviour".
-- Declared as `DefaultFoo`, the bean is found by **both** `Foo` and `DefaultFoo`, even
-  before it is instantiated, because the declared type already carries that information.
+`ScheduleProperties` (`@ConfigurationProperties(prefix = "app.schedule")`) maps four
+properties into `LocalDate` / `LocalDateTime`:
 
-### Injecting by a type that differs from the declaration
+| Property | Value | Type | How it's parsed |
+| -------- | ----- | ---- | --------------- |
+| `release-date` | `2026-01-15` | `LocalDate` | ISO, no annotation needed |
+| `review-date` | `15/01/2026` | `LocalDate` | `@DateTimeFormat(pattern = "dd/MM/yyyy")` |
+| `maintenance-window` | `2026-01-15T09:30:00` | `LocalDateTime` | ISO, no annotation needed |
+| `cutoff` | `2026-01-15 09:30` | `LocalDateTime` | `@DateTimeFormat(pattern = "yyyy-MM-dd HH:mm")` |
 
-When a consumer asks for `DefaultFoo` while the provider is declared as `Foo`, the
-context still starts. Autowiring is allowed to initialise candidate beans to discover
-their real type, so by the time the dependency is resolved the container knows the bean
-is really a `DefaultFoo`. The mismatch only bites in two situations:
+Spring Boot's binder reads ISO-8601 out of the box; `@DateTimeFormat` is what lets the
+non-ISO values bind. `SchedulePropertiesTest` verifies all four. The class is discovered
+through `@ConfigurationPropertiesScan` on the application.
 
-- pure type introspection that forbids eager init (the lookup above), and
-- ordering-sensitive wiring where the provider hasn't been created yet.
+## 4. Inspecting the context at startup
 
-**Takeaway:** declare `@Bean` methods with the type you want callers to depend on
-(almost always the interface), and inject that same type. Relying on the container to
-match a concrete type against an interface-typed declaration works by accident, not by
-contract.
+`ContextInspectionRunner` is a `CommandLineRunner` that, once the context is up, logs:
 
-## 2. `@Autowired` on a `final` field
+1. every property currently visible through the `Environment`, then
+2. all registered bean names in alphabetical order.
 
-This does not compile:
+The gathering logic sits in `ContextInspector`, which returns plain collections so it can
+be asserted in `ContextInspectorTest` rather than scraping log output.
 
-```java
-@Autowired
-private final Foo foo;   // error: variable foo might not have been initialized
-```
-
-A blank `final` field must be assigned during construction, and the compiler enforces
-that before Spring ever runs. Field injection works the other way around: Spring builds
-the object first and then reflects into the field to set it. Those two requirements are
-in direct conflict, so the language rejects it up front.
-
-The fix isn't a trick, it's the recommended style anyway &mdash; **constructor
-injection**, which assigns the `final` field exactly once while the object is being
-built:
-
-```java
-@Service
-public class FooReporter {
-
-    private final Foo foo;
-
-    public FooReporter(Foo foo) {   // Spring supplies the dependency here
-        this.foo = foo;
-    }
-}
-```
-
-`FinalFieldInjectionTest` loads the application and asserts that `FooReporter` comes back
-fully wired, proving the `final` field was populated through the constructor.
-
-## 3. Choosing a bean without `@Qualifier`
-
-`FooConfiguration` registers two `Foo` beans, `foo` (marked `@Primary`) and
-`reportingFoo`. There are two qualifier-free ways to disambiguate, and `QualifierFreeInjectionTest`
-shows they follow a strict order of precedence:
-
-| Situation | What the container does | Result |
-| --------- | ----------------------- | ------ |
-| Several candidates, one is `@Primary`, injection-point name matches nothing | picks the primary | `primary` |
-| Several candidates, **no** primary, injection-point name matches a bean | falls back to the name | matched bean |
-| Several candidates, one is `@Primary`, **and** the name matches a different bean | primary is checked first | `primary` |
-
-The last row is the subtle one: **`@Primary` is resolved before the bean-name fallback**,
-so a matching name cannot override a primary. Name-based selection is only effective when
-no candidate is primary &mdash; otherwise you need `@Qualifier` (or a more specific type).
-
-Name matching also depends on parameter names surviving compilation. The Spring Boot
-parent POM compiles with `-parameters`, so a constructor argument or `@Bean` method
-parameter named `reportingFoo` is enough to target the bean of that name.
+> The runner deliberately prints **all** environment properties, which includes OS
+> environment variables and system properties. That's useful for learning but would leak
+> secrets in a real deployment, so treat it as a diagnostic, not production code.
 
 ## Files
 
 | File | Role |
 | ---- | ---- |
-| `Foo`, `DefaultFoo` | the interface and its implementation |
-| `FooConfiguration` | declares the two `Foo` beans (one `@Primary`) |
-| `FooReporter` | constructor injection into a `final` field |
-| `InterfaceVsImplementationTest` | interface-vs-implementation matching behaviour |
-| `FinalFieldInjectionTest` | `final` field populated via the constructor |
-| `QualifierFreeInjectionTest` | `@Primary` vs bean-name precedence |
+| `application-local/dev/prod.properties` | per-profile datasource configuration |
+| `docker-compose.yml` | PostgreSQL for the `dev` profile |
+| `Note`, `NoteRepository` | a tiny entity to exercise the datasource |
+| `HyphenatedItems` | SpEL string-to-array parsing |
+| `ScheduleProperties` | date/time `@ConfigurationProperties` binding |
+| `ContextInspector`, `ContextInspectionRunner` | environment and bean reporting |
